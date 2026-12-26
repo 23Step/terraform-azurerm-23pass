@@ -1,4 +1,4 @@
-name: Validate Terraform & OpenTofu Modules
+name: CI & Zero-Secret E2E
 
 on:
   push:
@@ -10,16 +10,23 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   terraform:
-    name: Terraform fmt & validate
+    name: Terraform fmt, validate & test
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup Terraform
-        uses: hashicorp/setup-terraform@v3
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
         with:
           terraform_version: "1.10.5"
           terraform_wrapper: false
@@ -39,15 +46,24 @@ jobs:
             (cd "${dir}" && terraform init -backend=false -input=false && terraform validate)
           done
 
+      - name: Run Terraform tests
+        run: |
+          set -euo pipefail
+          terraform init -backend=false -input=false
+          terraform test
+
   tflint:
     name: TFLint
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup TFLint
-        uses: terraform-linters/setup-tflint@v4
+        uses: terraform-linters/setup-tflint@90f302c255ef959cbfb4bd10581afecdb7ece3e6 # v4
         with:
           tflint_version: latest
 
@@ -58,14 +74,17 @@ jobs:
         run: tflint --recursive --config "$(pwd)/.tflint.hcl"
 
   opentofu:
-    name: OpenTofu validate
+    name: OpenTofu validate & test
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup OpenTofu
-        uses: opentofu/setup-opentofu@v1
+        uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
         with:
           tofu_version: "1.9.0"
           tofu_wrapper: false
@@ -81,3 +100,183 @@ jobs:
             echo "=== OpenTofu validating ${dir} ==="
             (cd "${dir}" && tofu init -backend=false -input=false && tofu validate)
           done
+
+      - name: Run OpenTofu tests
+        run: |
+          set -euo pipefail
+          tofu init -backend=false -input=false
+          tofu test
+
+  e2e-authd-runtime:
+    name: E2E 23pass-authd Container Runtime
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Run 23pass-authd read-only container E2E against mock policy server
+        run: |
+          set -euo pipefail
+          WORKDIR="${RUNNER_TEMP}/e2e-authd"
+          mkdir -p "${WORKDIR}"
+
+          cat > "${WORKDIR}/mock-policy.mjs" <<'EOF'
+          import http from 'node:http';
+
+          const expectedSecret = process.env.MOCK_SECRET_KEY;
+          const policy = {
+            version: 1,
+            site_key: 'pk_test_azure_runtime_e2e',
+            hostname: 'app.e2e.example.com.au',
+            display_name: '23Pass Azure Runtime E2E App',
+            status: 'active',
+            mode: 'enforce',
+            route_strategy: 'protect_listed',
+            protected_routes: [
+              {
+                pattern: '/admin/*',
+                methods: [],
+                gate_policy: 'all_traffic',
+                min_identity_strength: 'standard',
+              },
+            ],
+            gate_policy: 'foreign_only',
+            min_identity_strength: 'standard',
+            session_ttl_days: 30,
+            block_au_vpns: true,
+            allow_verified_bots: false,
+            fail_open: false,
+            allowed_bot_categories: [],
+            bypass_paths: ['/public'],
+            ip_allowlist: [],
+            auth_origin: 'http://127.0.0.1:18080',
+            jwks: { keys: [] },
+            au_vpn_asns: [],
+            updated_at: new Date().toISOString(),
+          };
+
+          const server = http.createServer((req, res) => {
+            if (req.url === '/api/v1/policy') {
+              if (req.headers.authorization !== `Bearer ${expectedSecret}`) {
+                res.writeHead(401, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: 'unauthorized' }));
+                return;
+              }
+              res.writeHead(200, { 'Content-Type': 'application/json', ETag: '"azure-e2e-v1"' });
+              res.end(JSON.stringify(policy));
+              return;
+            }
+            res.writeHead(404);
+            res.end('not found');
+          });
+
+          server.listen(18080, '127.0.0.1', () => {
+            console.log('Mock 23Pass policy server listening on http://127.0.0.1:18080');
+          });
+          EOF
+
+          MOCK_SECRET_KEY="sk_test_azure_e2e_secret_0123456789abcdef" node "${WORKDIR}/mock-policy.mjs" &
+          MOCK_PID=$!
+
+          cleanup() {
+            docker rm -f pass23-authd-azure-e2e >/dev/null 2>&1 || true
+            kill "${MOCK_PID}" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          sleep 1
+
+          docker run -d \
+            --name pass23-authd-azure-e2e \
+            --network host \
+            --read-only \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            -e NODE_ENV=production \
+            -e PORT=2323 \
+            -e PASS23_SITE_KEY=pk_test_azure_runtime_e2e \
+            -e PASS23_SECRET_KEY=sk_test_azure_e2e_secret_0123456789abcdef \
+            -e PASS23_AUTH_ORIGIN=http://127.0.0.1:18080 \
+            -e PASS23_TRUSTED_GEO_PROVIDER=edge \
+            -e PASS23_PROXY_TYPE=nginx \
+            -e PASS23_PROXY_MODE=standard \
+            -e PASS23_LOCK_PROXY_MODE=true \
+            -e PASS23_TRUSTED_PROXY_HOPS=1 \
+            -e PASS23_DEFAULT_HOSTNAME=app.e2e.example.com.au \
+            ghcr.io/23step/23pass-authd:latest
+
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:2323/readyz >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+          # 1. GET /healthz -> 200
+          HEALTHZ_CODE=$(curl -sS -o /tmp/healthz.json -w "%{http_code}" http://127.0.0.1:2323/healthz)
+          test "${HEALTHZ_CODE}" -eq 200
+          jq -e '.ok == true and .policy_synced == true' /tmp/healthz.json >/dev/null
+
+          # 2. GET /readyz -> 200
+          READYZ_CODE=$(curl -sS -o /tmp/readyz.json -w "%{http_code}" http://127.0.0.1:2323/readyz)
+          test "${READYZ_CODE}" -eq 200
+          jq -e '.ready == true and .policy_synced == true' /tmp/readyz.json >/dev/null
+
+          # 3. GET /check for /public -> 200 and strips spoofed X-23Pass-Verified / X-23Pass-User-Id
+          PUBLIC_CODE=$(curl -sS -D /tmp/public.hdr -o /dev/null -w "%{http_code}" \
+            -H "X-Original-URI: /public" \
+            -H "X-Original-Method: GET" \
+            -H "X-Forwarded-Host: app.e2e.example.com.au" \
+            -H "X-Forwarded-Proto: https" \
+            -H "X-23Pass-Verified: true" \
+            -H "X-23Pass-User-Id: spoofed-admin" \
+            http://127.0.0.1:2323/check)
+          test "${PUBLIC_CODE}" -eq 200
+          grep -iE "^x-23pass-verified: 0\r?$" /tmp/public.hdr
+          ! grep -iq "spoofed-admin" /tmp/public.hdr
+
+          # 4. GET /check for /admin/secret (browser) -> 302 redirect to /verify
+          ADMIN_BROWSER_CODE=$(curl -sS -D /tmp/admin.hdr -o /dev/null -w "%{http_code}" \
+            -H "X-Original-URI: /admin/secret" \
+            -H "X-Original-Method: GET" \
+            -H "X-Forwarded-Host: app.e2e.example.com.au" \
+            -H "X-Forwarded-Proto: https" \
+            -H "Accept: text/html" \
+            -H "Sec-Fetch-Mode: navigate" \
+            http://127.0.0.1:2323/check)
+          test "${ADMIN_BROWSER_CODE}" -eq 302
+          grep -iE "^location: http://127\.0\.0\.1:18080/verify\?" /tmp/admin.hdr
+
+          # 5. GET /check?mode=nginx for /admin/secret -> still 302 (PASS23_LOCK_PROXY_MODE=true)
+          LOCKED_CODE=$(curl -sS -o /dev/null -w "%{http_code}" \
+            -H "X-Original-URI: /admin/secret" \
+            -H "X-Original-Method: GET" \
+            -H "X-Forwarded-Host: app.e2e.example.com.au" \
+            -H "X-Forwarded-Proto: https" \
+            -H "Accept: text/html" \
+            -H "Sec-Fetch-Mode: navigate" \
+            "http://127.0.0.1:2323/check?mode=nginx")
+          test "${LOCKED_CODE}" -eq 302
+
+          # 6. GET /_23pass_auth_nginx for /admin/secret -> 401 + X-23Pass-Redirect
+          NGINX_CODE=$(curl -sS -D /tmp/nginx.hdr -o /tmp/nginx.json -w "%{http_code}" \
+            -H "X-Original-URI: /admin/secret" \
+            -H "X-Original-Method: GET" \
+            -H "X-Forwarded-Host: app.e2e.example.com.au" \
+            -H "X-Forwarded-Proto: https" \
+            -H "Accept: text/html" \
+            -H "Sec-Fetch-Mode: navigate" \
+            http://127.0.0.1:2323/_23pass_auth_nginx)
+          test "${NGINX_CODE}" -eq 401
+          grep -iE "^x-23pass-action: redirect\r?$" /tmp/nginx.hdr
+          grep -iE "^x-23pass-redirect: http://127\.0\.0\.1:18080/verify\?" /tmp/nginx.hdr
+
+          echo "All 23pass-authd Azure Container Apps runtime E2E assertions passed!"

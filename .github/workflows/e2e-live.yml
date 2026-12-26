@@ -1,0 +1,196 @@
+name: Live Sandbox E2E (Azure Container Apps)
+
+on:
+  workflow_dispatch:
+    inputs:
+      location:
+        description: Azure region for ephemeral e2e-<run_id> sandbox resources
+        type: choice
+        default: australiaeast
+        options:
+          - australiaeast
+          - australiasoutheast
+      scenario:
+        description: Deployment scenario to verify against Azure sandbox
+        type: choice
+        default: internal-authd
+        options:
+          - internal-authd
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-live-azure-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  e2e-live-azure:
+    name: Azure Sandbox E2E (Keyless OIDC)
+    if: github.repository_owner == '23Step' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: e2e-sandbox
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Check e2e-sandbox Azure OIDC configuration
+        id: check_config
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID || vars.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID || vars.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID || vars.AZURE_SUBSCRIPTION_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "${AZURE_CLIENT_ID}" ] || [ -z "${AZURE_TENANT_ID}" ] || [ -z "${AZURE_SUBSCRIPTION_ID}" ]; then
+            {
+              echo "## Live Azure Sandbox E2E Skipped (Not Configured)"
+              echo ""
+              echo "Configure the following in the repository **\`e2e-sandbox\`** Environment (with required reviewers and \`main\`-only branch policy):"
+              echo ""
+              echo "- [ ] \`AZURE_CLIENT_ID\` — Microsoft Entra App Registration / User-Assigned Managed Identity client ID with federated OIDC credential scoped to \`repo:23Step/terraform-azurerm-23pass:environment:e2e-sandbox\`"
+              echo "- [ ] \`AZURE_TENANT_ID\` — Azure Entra tenant ID"
+              echo "- [ ] \`AZURE_SUBSCRIPTION_ID\` — Isolated Azure sandbox subscription ID (least-privilege Contributor on sandbox scope)"
+              echo "- [ ] Optional: \`PASS23_SITE_KEY\` and \`PASS23_SECRET_KEY\` secrets for a sandbox 23Pass Site (defaults to synthetic \`pk_test_...\` keys when omitted)"
+            } >> "${GITHUB_STEP_SUMMARY}"
+            echo "configured=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          echo "configured=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Azure Login (Keyless OIDC)
+        if: steps.check_config.outputs.configured == 'true'
+        uses: azure/login@514eba5804f0f7e4d1ff10eb33856fe14bc5f3f2 # v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID || vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID || vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID || vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Setup Terraform
+        if: steps.check_config.outputs.configured == 'true'
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: "1.10.5"
+          terraform_wrapper: false
+
+      - name: Initialize ephemeral Azure E2E workspace
+        id: tf_init
+        if: steps.check_config.outputs.configured == 'true'
+        env:
+          MODULE_DIR: ${{ github.workspace }}
+          RUN_ID: ${{ github.run_id }}
+          AZURE_LOCATION: ${{ inputs.location }}
+          ARM_USE_OIDC: "true"
+          ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID || vars.AZURE_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID || vars.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID || vars.AZURE_SUBSCRIPTION_ID }}
+        run: |
+          set -euo pipefail
+          TF_DIR="${RUNNER_TEMP}/e2e-live-azure"
+          mkdir -p "${TF_DIR}"
+
+          cat > "${TF_DIR}/main.tf" <<EOF
+          terraform {
+            required_version = ">= 1.6.0"
+            required_providers {
+              azurerm = {
+                source  = "hashicorp/azurerm"
+                version = ">= 4.0.0, < 5.0.0"
+              }
+            }
+          }
+
+          provider "azurerm" {
+            features {
+              resource_group {
+                prevent_deletion_if_contains_resources = false
+              }
+            }
+          }
+
+          variable "pass23_site_key" {
+            type = string
+          }
+
+          variable "pass23_secret_key" {
+            type      = string
+            sensitive = true
+          }
+
+          resource "azurerm_resource_group" "e2e" {
+            name     = "rg-pass23-e2e-${RUN_ID}"
+            location = "${AZURE_LOCATION}"
+            tags = {
+              purpose    = "ci-e2e-sandbox"
+              managed_by = "terraform"
+              run_id     = "${RUN_ID}"
+            }
+          }
+
+          module "pass23_e2e" {
+            source = "${MODULE_DIR}"
+
+            enable_site_guard_container_app = true
+            resource_group_name             = azurerm_resource_group.e2e.name
+            location                        = azurerm_resource_group.e2e.location
+            name                            = "e2e-${RUN_ID}"
+            pass23_site_key                 = var.pass23_site_key
+            pass23_secret_key               = var.pass23_secret_key
+            pass23_trusted_geo_provider     = "edge"
+            pass23_proxy_type               = "nginx"
+            pass23_proxy_mode               = "standard"
+            external_ingress_enabled        = false
+            min_replicas                    = 0
+            max_replicas                    = 1
+
+            tags = {
+              purpose    = "ci-e2e-sandbox"
+              managed_by = "terraform"
+              run_id     = "${RUN_ID}"
+            }
+          }
+          EOF
+
+          cd "${TF_DIR}"
+          terraform init -input=false
+
+      - name: Apply ephemeral Container App and check zero drift
+        if: steps.check_config.outputs.configured == 'true' && steps.tf_init.outcome == 'success'
+        env:
+          ARM_USE_OIDC: "true"
+          ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID || vars.AZURE_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID || vars.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID || vars.AZURE_SUBSCRIPTION_ID }}
+          PASS23_SITE_KEY_SECRET: ${{ secrets.PASS23_SITE_KEY }}
+          PASS23_SECRET_KEY_SECRET: ${{ secrets.PASS23_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}/e2e-live-azure"
+          export TF_VAR_pass23_site_key="${PASS23_SITE_KEY_SECRET:-pk_test_azure_sandbox_e2e}"
+          export TF_VAR_pass23_secret_key="${PASS23_SECRET_KEY_SECRET:-sk_test_azure_sandbox_e2e_$(openssl rand -hex 12)}"
+
+          terraform apply -auto-approve -input=false
+          terraform plan -detailed-exitcode -input=false
+
+      - name: Always destroy ephemeral Azure sandbox resources
+        if: always() && steps.check_config.outputs.configured == 'true' && steps.tf_init.outcome == 'success'
+        env:
+          ARM_USE_OIDC: "true"
+          ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID || vars.AZURE_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID || vars.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID || vars.AZURE_SUBSCRIPTION_ID }}
+          PASS23_SITE_KEY_SECRET: ${{ secrets.PASS23_SITE_KEY }}
+          PASS23_SECRET_KEY_SECRET: ${{ secrets.PASS23_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}/e2e-live-azure"
+          export TF_VAR_pass23_site_key="${PASS23_SITE_KEY_SECRET:-pk_test_azure_sandbox_e2e}"
+          export TF_VAR_pass23_secret_key="${PASS23_SECRET_KEY_SECRET:-sk_test_azure_sandbox_e2e_teardown}"
+
+          terraform destroy -auto-approve -input=false

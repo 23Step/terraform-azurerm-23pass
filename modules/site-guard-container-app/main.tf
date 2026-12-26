@@ -75,8 +75,8 @@ resource "azurerm_container_app_environment" "this" {
   resource_group_name            = var.resource_group_name
   log_analytics_workspace_id     = azurerm_log_analytics_workspace.this[0].id
   infrastructure_subnet_id       = var.infrastructure_subnet_id
-  internal_load_balancer_enabled = var.infrastructure_subnet_id != null ? var.internal_load_balancer_enabled : false
-  zone_redundancy_enabled        = var.zone_redundancy_enabled
+  internal_load_balancer_enabled = var.infrastructure_subnet_id != null ? var.internal_load_balancer_enabled : null
+  zone_redundancy_enabled        = var.infrastructure_subnet_id != null ? var.zone_redundancy_enabled : null
   tags                           = var.tags
 }
 

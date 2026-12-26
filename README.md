@@ -85,6 +85,12 @@ module "pass23_azure" {
 - [`examples/complete`](examples/complete) — Full Azure Container Apps deployment with Key Vault secret reference, reverse-proxy sidecar container, and external HTTPS ingress
 - [`examples/internal-authd-only`](examples/internal-authd-only) — Minimal internal-only `23pass-authd` deployment inside an existing Container App Environment
 
+## Testing & CI Security
+
+- **Local unit & guardrail tests**: Run `terraform init -backend=false && terraform test` (or `tofu test`) to validate Key Vault + User-Assigned Managed Identity wiring, `australiaeast` defaults, `PASS23_LOCK_PROXY_MODE = "true"`, optional proxy sidecar wiring, and negative `expect_failures` security guardrails.
+- **Fork-safe CI + runtime E2E (`.github/workflows/ci.yml`)**: Runs with zero secrets, `permissions: { contents: read }`, `persist-credentials: false`, and SHA-pinned Actions. Includes `e2e-authd-runtime`, launching the real read-only `ghcr.io/23step/23pass-authd:latest` container against a local mock policy server to verify `/healthz`, `/readyz`, `/check`, `/_23pass_auth_nginx`, locked proxy mode, and spoofed header stripping.
+- **Maintainer-only live Azure sandbox E2E (`.github/workflows/e2e-live.yml`)**: Manual `workflow_dispatch`-only workflow restricted to `main` and the protected `e2e-sandbox` Environment using keyless Azure OIDC (`azure/login`), provisioning ephemeral `e2e-<run_id>` Container App resources in `australiaeast`, verifying zero drift, and always tearing down via `terraform destroy`.
+
 ## 23Step Official Terraform & OpenTofu Modules
 
 | Repository | Registry Source | Site Guard (Route Guard) | 3FA Login & Enterprise SSO |
